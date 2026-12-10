@@ -1,0 +1,14 @@
+# Attempt 4 — Findings: rev-arch-4 (Architecture & Scalability + Clarity)
+
+**Domain scores: Architecture 24/25 · Clarity 9.5/10. No blockers.** All v3 architecture fixes verify complete (hash-scope coherent; Δt/d07-d11 consistent; pairing/anti-replay, HSM countersignature scope, re-anchoring sound; §13.2 rows and §17.2 checksums recompute exactly). Residues are transition holes and presentation-level items.
+
+## Findings
+
+1. **[MAJOR] (new) §8.2/§6.3/§4.1/§10.5 — default-pack IDENTITY_FURNISHED has no outgoing edge.** In default packs (biometrics disabled), the only path runs through pack-enabled corroboration (IDENTITY_CORROBORATED); §6.3's blanket "never an uncorroborated driver notice" and Agent 9's IDENTITY_FURNISHED trigger conflict — **K9b is unreachable in the default India configuration**. **Fix:** add default-pack edge `IDENTITY_FURNISHED → DRIVER_NOTICE_ISSUED` (declaration-based, no biometric check); scope "uncorroborated" in §6.3/D7/§4.3 to corroboration-enabled packs.
+2. **[MAJOR] (new) §8.2 vs §8.3/§12.4 — no `OWNER_RESPONSE_WINDOW → OWNER_PAID` transition** although the owner-response API accepts "pay" during the window; a paying owner falls to lapse → OWNER_LIABLE → dunning (wrongful dunning on the highest-volume owner action). **Fix:** add `OWNER_RESPONSE_WINDOW → OWNER_PAID → CLOSED`; reconcile §12.4 wording.
+3. **[MAJOR] (new) §7.4 — TSA-compromise playbook lacks governed effective-time revocation** for TSA/CA/anchor certs (§7.5 defines it only for device certs); blanket revocation would invalidate every historical token corpus-wide. **Fix:** extend §7.5 effective-time semantics to TSA/CA/anchor certs; historical tokens predating effective revocation stay valid via the cert archive.
+4. **[MINOR] (new) App. E — resident high end: (266 + 4) × 2.5 = 675 TB, stated 665** (no-case pool included at low end, dropped at high end). **Fix:** restate 88–675 TB.
+5. **[MINOR] (new) App. D/§17.2 — "3-yr weighted ≈ 112 FTE" reproduces only over a 33-month M3–M36 window (3693/33 ≈ 112); over 36 months ≈ 103.** **Fix:** state the averaging window or recompute (≈ 103 FTE → staffing ₹21.6–34.0 Cr).
+6. **[MINOR] (new) §8.1.1 vs §8.1/§6.2 — manifest example lists only f02 while the event declares f01–f03 (best-3 sealed)**; event↔manifest join fails on the P0 deliverable's own example. **Fix:** include f01/f03 or mark the excerpt abridged.
+7. **[MINOR] (new) §3.1 diagram — A1–A5 labels don't match the §4.1 roster; Agent 6 absent from evidence.sealed consumers; ingest-record ledger write drawn as A2 → LED** (should be on the ingest path). **Fix:** relabel as layer groups, add Agent 6, move the ledger write to the ingest path.
+8. **[MINOR] (new) §12.1/App. D — supervisor 0.18 reviewer-equivalents underived** (0.12 cases at 40–60 s vs 90 s ≈ 0.07–0.15). **Fix:** show the rejection-weighting math or restate.

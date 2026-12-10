@@ -1,0 +1,12 @@
+# Attempt 4 — Findings: rev-sec-4 (Security & Evidence Integrity)
+
+**Domain score: 13/15.** All attempt-3 security/evidence findings verifiably fixed in v4 (hash-scope + JCS; HSM countersign over both tokens + manifestHash + internal time + ledgerSeq; witness receipts + fork alarm; atomic append + seq-gap; counter-watermark admission + gap dispositions; lock-at-write residency + quorum-safe escrow; TSA playbook; crypto-agility — each confirmed in §7, §8.1.1, §10.4, §11, §14.4, App. B/E and correctly mapped in Appendix I). Two newly introduced majors keep it below 14.
+
+## Findings
+
+1. **[MAJOR] (new) §7.2(1)/§11.1 — the offline verifier's WORM byte-equality assert is unbuildable:** an offline verifier has no WORM access. **Fix:** verifier asserts manifest bytes == ingest-record `manifestHash` (offline-sufficient); move WORM byte-equality to the §7.6 daily storage-inventory/Object-Lock reconciliation, or have court exports carry a signed storage-inventory extract.
+2. **[MAJOR] (new) §7.4 vs §7.2 — TSA re-anchor collides with the fork alarm** ("two witnessed heads for the same ledgerLength → SEV-1"): a legitimate re-anchor can fire the alarm, or a real fork can masquerade as a re-anchor. **Fix:** re-anchor products = distinct head type/epoch appended via `ingest-record.supplement`-style chaining; fork alarm keyed on duplicate `(ledgerLength, headType)` excluding declared re-anchor epochs.
+3. **[MINOR] (v3 fix incomplete) §7.5/§7.6 — `deferred.review` middle branch has no resolution path; §7.6 dispositions scoped to `deferred.timestamp` only.** **Fix:** route `deferred.review` into the same counter-gap analysis with an explicit third disposition.
+4. **[MINOR] (new) §7.6 — "one transaction" contradicts "crash between steps leaves seq.gap":** a single atomic transaction cannot leave partial state. **Fix:** two-phase semantics — reserve seq + persist pending record, then append; recovery writer emits `seq.gap` for burned seqs.
+5. **[MINOR] (new) App. E vs §7.2 — the ×2.5 multiplier includes "witness/mirror overhead" (~0.5×) but the mirror is MBs/yr.** **Fix:** restate as ×2 (WORM + replica) + MB-scale mirror; size other overhead (renditions) explicitly.
+6. **[MINOR] (new) §8.1.1/§7.1 — `c01` "signedBy: device" never defines what the device/calibration-record signature covers.** **Fix:** state the c01 signature tuple (JCS-canonical record body + deviceCertSerial) in §7.1; mirror in the manifest schema.
