@@ -1,0 +1,109 @@
+# Edge Simulator Configuration
+device:
+  device_id: "SG-EDGE-SIM-001"
+  site_id: "SG-BLR-SIM-001"
+  lane_id: 1
+  direction: "APPROACHING"
+  firmware_version: "fw-sim-1.0.0"
+  config_hash: "sha256:simulator_config_v1"
+  # Ed25519 private key for device signing (base64 encoded)
+  # Generate with: python -c "from cryptography.hazmat.primitives.asymmetric import ed25519; import base64; k=ed25519.Ed25519PrivateKey.generate(); print(base64.b64encode(k.private_bytes_raw()).decode())"
+  signing_key_b64: ""  # Will auto-generate if empty
+
+site:
+  lat: 12.9716
+  lon: 77.5946
+  heading_deg: 274
+  speed_limit_kph: 60
+  tolerance_kph: 3
+  # Trigger range in meters
+  trigger_range_min_m: 30
+  trigger_range_max_m: 80
+
+radar:
+  frequency_ghz: 24.125
+  azimuth_beam_deg: 5
+  max_tracks: 32
+  # Cosine compensation residual error (km/h)
+  cos_comp_residual_kph: 0.5
+  # Measurement noise (km/h, 1-sigma)
+  measurement_noise_kph: 0.8
+  # Track update rate (Hz)
+  update_rate_hz: 10
+
+camera_plate:
+  resolution_mp: 8
+  shutter: "global"
+  exposure_ms: 1
+  focal_length_mm: 25
+  # Burst: 20 fps over 400ms = 8 frames
+  burst_fps: 20
+  burst_duration_ms: 400
+  strobe_wavelengths_nm: [850, 0]  # 850nm IR + white
+
+camera_driver:
+  resolution_mp: 5
+  ir_wavelength_nm: 940
+  fallback_wavelength_nm: 850
+  polarizer: true
+  burst_fps: 8
+  burst_duration_ms: 400
+
+time:
+  # PTP/GNSS sync
+  clock_source: "PTP_GNSS"
+  # Max clock offset (ns) - simulated
+  max_offset_ns: 5000
+  holdover_max_ms_per_24h: 1
+
+processing:
+  # ANPR consensus settings
+  anpr_min_frames: 3
+  anpr_min_char_confidence: 0.97
+  anpr_max_edit_distance: 1
+  # Driver face quality thresholds
+  face_max_pose_deg: 25
+  face_min_blur_score: 0.5
+  face_min_ocular_px: 60
+  # Dual verification
+  v2_frame_pair_spacing: 4  # frames apart at 20fps = 200ms
+  v2_max_pair_spacing: 5    # frames apart at 20fps = 250ms
+  v2_max_ground_error_cm: 3
+  v2_agreement_gate_kph: 2
+  v2_agreement_gate_pct: 3
+
+simulation:
+  # Vehicles per hour per lane
+  vehicular_volume_per_hour: 1000
+  # Speed violation incidence (0.5-2%)
+  violation_incidence: 0.012
+  # Vehicle class distribution
+  vehicle_classes:
+    LMV: 0.65
+    SUV: 0.15
+    "2W": 0.15
+    HGV: 0.03
+    BUS: 0.02
+  # Plate formats by region (India)
+  plate_formats:
+    - "KA{2d}{2u}{4d}"  # KA01AB1234
+    - "MH{2d}{2u}{4d}"
+    - "DL{2d}{2u}{4d}"
+    - "TN{2d}{2u}{4d}"
+    - "AP{2d}{2u}{4d}"
+  # Simulation speed multiplier (1.0 = real-time)
+  speed_multiplier: 10.0
+  # Max violations to simulate (0 = unlimited)
+  max_violations: 0
+
+ingest_api:
+  base_url: "http://localhost:8080/v1"
+  # mTLS cert paths (for production)
+  cert_file: ""
+  key_file: ""
+  ca_file: ""
+  # Pair timeout (seconds)
+  pair_timeout_sec: 600
+  # Retry settings
+  max_retries: 3
+  retry_backoff_sec: 5
