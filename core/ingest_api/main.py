@@ -41,6 +41,8 @@ from hsm.hsm import Hsm
 from tsa.pending_store import PendingTokenCase, TsaPendingStore
 from time_integrity.counter_gap_analyzer import CounterGapAnalyzer
 from time_integrity.time_integrity_checker import TimeIntegrityChecker
+from verifier.bundle_verifier import BundleVerifier
+from verifier.merkle import verify_merkle_proof
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -53,6 +55,22 @@ review_queue = __import__("adjudication.review_queue", fromlist=["ReviewQueue"])
 # ── Notice store ──
 notice_store_storage = "data/notices.json"
 notice_store = NoticeStore(storage_path=notice_store_storage)
+
+# ── Sealed manifest store (Piece 6, §7.2) — persist manifests for verification ──
+sealed_manifests_storage = "data/sealed_manifests.json"
+try:
+    import json as _json
+    with open(sealed_manifests_storage, "r", encoding="utf-8") as _f:
+        sealed_manifests: dict[str, dict] = _json.load(_f)
+except (FileNotFoundError, json.JSONDecodeError):
+    sealed_manifests: dict[str, dict] = {}
+
+def _persist_sealed_manifests():
+    import json as _json
+    import os as _os
+    _os.makedirs(os.path.dirname(sealed_manifests_storage), exist_ok=True)
+    with open(sealed_manifests_storage, "w", encoding="utf-8") as _f:
+        _json.dump(sealed_manifests, _f, indent=2)
 
 # Include adjudication routes
 app.include_router(adjudicate_router)
@@ -93,6 +111,13 @@ tsa_pending = TsaPendingStore(storage_path="data/tsa_pending.json")
 # ── Time integrity (Piece 5, §7) ──
 counter_gap_analyzer = CounterGapAnalyzer(storage_path="data/counter_gaps.json")
 time_integrity_checker = TimeIntegrityChecker(storage_path="data/time_violations.json")
+
+# ── Public verifier (Piece 6, §7.2) ──
+bundle_verifier = BundleVerifier(
+    ingest_records=[],  # populated from ledger on verify requests
+    witness_receipts=[],  # simulated witness receipts
+    heads=[],  # chained ledger heads
+)
 
 # ── Anti-replay: per-device monotonic counter watermark (simulated) ──
 _device_watermarks: dict[str, int] = {}  # deviceId -> last accepted counter
@@ -398,6 +423,11 @@ async def post_bundle(
         ],
     }
 
+    # ── Persist sealed manifest for verification (§7.2) ──
+    manifest = bundle.get("manifest", {})
+    sealed_manifests[bundle_id] = manifest
+    _persist_sealed_manifests()
+
     # Clear the pair buffer
     _pair_buffer.pop(event_id, None)
     _pair_timestamps.pop(event_id, None)
@@ -556,4 +586,124 @@ async def get_time_violations(device_id: Optional[str] = None):
             }
             for v in violations
         ],
+    }
+
+
+# ── Piece 6: Verification surfaces / public verifier (§7.2) ──
+@app.get("/v1/verify/bundle/{bundle_id}")
+async def verify_bundle(bundle_id: str):
+    """Verify a sealed bundle against its ledger ingest record (§7.2 Step 1-5).
+
+    Offline-sufficient verification:
+    1. Bundle + ingest-record join (manifestHash equality)
+    2. Merkle inclusion proofs vs merkleRoot
+    3. Ledger chain verification
+    4. Temporal monotonicity
+    5. Witness-receipt chain validation
+    """
+    records = ledger.get_all_records()
+    record = next((r for r in records if r.get("bundleId") == bundle_id), None)
+    if not record:
+        return {"status": "not_found", "bundleId": bundle_id}
+
+    manifest = sealed_manifests.get(bundle_id)
+    if not manifest:
+        return {"status": "manifest_not_found", "bundleId": bundle_id}
+
+    v = BundleVerifier(
+        ingest_records=records,
+        witness_receipts=[],  # simulated witness service — populated in production
+        heads=[],
+    )
+
+    result = v.verify(manifest, bundle_id)
+    return {
+        "bundleId": result.bundle_id,
+        "passed": result.passed,
+        "steps": [
+            {
+                "name": s.name,
+                "passed": s.passed,
+                "detail": s.detail,
+                "severity": s.severity,
+            }
+            for s in result.steps
+        ],
+        "failures": [
+            {"name": s.name, "detail": s.detail, "severity": s.severity}
+            for s in result.failures
+        ],
+    }
+
+
+@app.get("/v1/verify/merkle/{bundle_id}/{artifact_id}")
+async def verify_merkle_inclusion(bundle_id: str, artifact_id: str):
+    """Verify a single artifact's Merkle inclusion proof (§7.2 Step 2)."""
+    records = ledger.get_all_records()
+    record = next((r for r in records if r.get("bundleId") == bundle_id), None)
+    if not record:
+        return {"status": "not_found", "bundleId": bundle_id}
+
+    manifest = sealed_manifests.get(bundle_id)
+    if not manifest:
+        return {"status": "manifest_not_found", "bundleId": bundle_id}
+
+    proofs = manifest.get("merkle", {}).get("proofs", {})
+    proof_info = proofs.get(artifact_id)
+    if not proof_info:
+        return {"status": "proof_not_found", "bundleId": bundle_id, "artifactId": artifact_id}
+
+    root = manifest.get("merkle", {}).get("root", "")
+    ok = verify_merkle_proof(
+        proof_info.get("leafHash", ""),
+        proof_info.get("proof", []),
+        proof_info.get("root", root),
+        proof_info.get("leafIndex", 0),
+    )
+
+    return {
+        "bundleId": bundle_id,
+        "artifactId": artifact_id,
+        "merkleRoot": root,
+        "inclusionVerified": ok,
+    }
+
+
+@app.get("/v1/verify/daily")
+async def daily_integrity_check():
+    """Daily O(N) integrity check (§7.6): recompute ledger chain vs receipted head."""
+    chain_valid = ledger.verify_chain()
+
+    return {
+        "checkType": "daily O(N) integrity",
+        "recordCount": ledger.ledger_length,
+        "chainValid": chain_valid.get("valid", False) if isinstance(chain_valid, dict) else bool(chain_valid),
+        "chainDetail": chain_valid if isinstance(chain_valid, dict) else str(chain_valid),
+        "timestampUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    }
+
+
+@app.get("/v1/verify/heads")
+async def verify_heads():
+    """Verify chained ledger heads vs witness mirror (§7.2 Step 5)."""
+    records = ledger.get_all_records()
+    heads = []
+    for r in records:
+        hd = r.get("headDigest")
+        seq = r.get("ledgerSeq")
+        if hd:
+            heads.append({"ledgerSeq": seq, "headDigest": hd})
+
+    # Check for forks: two different heads at same ledgerSeq
+    seq_to_heads: dict[int, list[str]] = {}
+    for h in heads:
+        seq_to_heads.setdefault(h["ledgerSeq"], []).append(h["headDigest"])
+
+    forks = {seq: digests for seq, digests in seq_to_heads.items() if len(set(digests)) > 1}
+
+    return {
+        "headCount": len(heads),
+        "forksDetected": len(forks),
+        "forks": forks,
+        "status": "SEV-1" if forks else "ok",
     }

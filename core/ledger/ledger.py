@@ -45,6 +45,9 @@ class IngestRecord:
     hsm_countersignature: Optional[str] = None
     hsm_internal_time: Optional[str] = None
     record_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    head_digest: Optional[str] = None
+    previous_head_digest: Optional[str] = None
+    day_digest: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -59,6 +62,9 @@ class IngestRecord:
             "ledgerSeq": self.ledger_seq,
             "hsmCountersignature": self.hsm_countersignature,
             "hsmInternalTime": self.hsm_internal_time,
+            "headDigest": self.head_digest,
+            "previousHeadDigest": self.previous_head_digest,
+            "dayDigest": self.day_digest,
         }
 
     def to_canonical_json(self) -> str:
@@ -223,6 +229,11 @@ class CustodyLedger:
         head_input = f"{prev_head}|{seq}|{day_hash}".encode()
         head_digest = hashlib.sha256(head_input).hexdigest()
 
+        # Store head fields on the record for verification (§7.2)
+        record.head_digest = head_digest
+        record.previous_head_digest = prev_head
+        record.day_digest = day_hash
+
         head = HeadRecord(
             head_digest=head_digest,
             previous_head_digest=prev_head,
@@ -354,6 +365,10 @@ class CustodyLedger:
             if r.bundle_id == bundle_id:
                 return r
         return None
+
+    def get_all_records(self) -> list[dict]:
+        """Return all ingest records as dicts (for verification surfaces)."""
+        return [r.to_dict() for r in self.records]
 
     def peek_next_seq(self) -> int:
         """Return the next ledger sequence number without appending."""

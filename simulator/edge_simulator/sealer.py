@@ -85,7 +85,11 @@ class EvidenceBundle:
     sealed_at_utc: str = ""
 
     def compute_merkle_root(self) -> str:
-        """Compute Merkle root from artifact hashes."""
+        """Compute Merkle root from artifact hashes.
+
+        Returns the root hex string and populates self.leaves with per-artifact
+        leaf entries (hash + index) used for inclusion proofs.
+        """
         if not self.artifacts:
             return hashlib.sha256(b"").hexdigest()
 
@@ -105,6 +109,47 @@ class EvidenceBundle:
             current_level = next_level
 
         return current_level[0].hex()
+
+    def merkle_proof(self, artifact_index: int) -> Optional[list[dict]]:
+        """Generate a Merkle inclusion proof for the artifact at `artifact_index`.
+
+        Returns a list of {position, hash} sibling entries, or None if the index
+        is out of range. Position is 'left' or 'right' indicating where the
+        sibling sits relative to the node being proven.
+        """
+        if not self.artifacts:
+            return None
+        if artifact_index < 0 or artifact_index >= len(self.artifacts):
+            return None
+
+        leaf_hashes = [a.sha256().encode() for a in self.artifacts]
+        proof: list[dict] = []
+        index = artifact_index
+
+        current_level = leaf_hashes[:]
+        while len(current_level) > 1:
+            next_level = []
+            for i in range(0, len(current_level), 2):
+                left = current_level[i]
+                right = current_level[i + 1] if i + 1 < len(current_level) else left
+                combined = hashlib.sha256(left + right).digest()
+                next_level.append(combined)
+
+            # Determine sibling for the node at `index`
+            pair_index = index if index % 2 == 0 else index - 1
+            sibling_index = index + 1 if index % 2 == 0 else index - 1
+
+            if pair_index % 2 == 0:
+                # Our node is left; sibling is right
+                proof.append({"position": "right", "hash": current_level[sibling_index].hex()})
+            else:
+                # Our node is right; sibling is left
+                proof.append({"position": "left", "hash": current_level[pair_index].hex()})
+
+            index = pair_index // 2
+            current_level = next_level
+
+        return proof
 
     def seal(self, device_cert_serial: str, firmware_version: str,
              config_hash: str, monotonic_counter: int,
@@ -197,6 +242,18 @@ class EvidenceBundle:
 
     def to_manifest(self) -> dict:
         """Export bundle as manifest dict (trust-block-excluded for hashing)."""
+        # Merkle inclusion proofs for each artifact (verification surfaces §7.2)
+        merkle_proofs = {}
+        for i, a in enumerate(self.artifacts):
+            proof = self.merkle_proof(i)
+            merkle_proofs[a.id] = {
+                "artifactId": a.id,
+                "leafIndex": i,
+                "leafHash": a.sha256(),
+                "proof": proof if proof else [],
+                "root": self.merkle_root,
+            }
+
         manifest = {
             "manifestVersion": self.manifest_version,
             "bundleId": self.bundle_id,
@@ -205,6 +262,7 @@ class EvidenceBundle:
             "merkle": {
                 "root": self.merkle_root,
                 "leaves": self.leaves,
+                "proofs": merkle_proofs,
             },
             "deviceSignature": self.device_signature,
             "deviceRecord": self.device_record or {},
