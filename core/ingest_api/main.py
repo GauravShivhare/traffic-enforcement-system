@@ -28,8 +28,23 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ledger.ledger import CustodyLedger, IngestRecord
+from adjudication.api import router as adjudicate_router
+from adjudication.review_queue import ReviewItem, ReviewStatus
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
+
+# ── Adjudication review queue ──
+review_queue_storage = "data/review_queue.json"
+review_queue = __import__("adjudication.review_queue", fromlist=["ReviewQueue"]).ReviewQueue(
+    storage_path=review_queue_storage
+)
+
+# Include adjudication routes
+app.include_router(adjudicate_router)
+
+# Inject shared review queue into the api module
+import adjudication.api as _adjudication_api
+_adjudication_api.set_review_queue(review_queue)
 
 # ── In-memory pair buffer (production: Redis keyed by eventId, 10-min TTL) ──
 _pair_buffer: dict[str, dict] = {}
@@ -243,6 +258,19 @@ async def post_bundle(
     # Clear the pair buffer
     _pair_buffer.pop(event_id, None)
     _pair_timestamps.pop(event_id, None)
+
+    # ── Add to adjudication review queue (mandatory human-in-the-loop) ──
+    metadata = buffered["metadata"]
+    review_item = ReviewItem(
+        item_id=str(uuid.uuid4()),
+        bundle_id=bundle_id,
+        event_id=event_id,
+        device_id=buffered["deviceId"],
+        site_id=metadata.get("siteId", ""),
+        status=ReviewStatus.PENDING,
+        metadata=metadata,
+    )
+    review_queue.add(review_item)
 
     return {
         "status": "sealed_and_ingested",

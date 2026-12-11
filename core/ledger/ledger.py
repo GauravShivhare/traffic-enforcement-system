@@ -14,6 +14,21 @@ from datetime import datetime, timezone
 from typing import Optional
 
 
+def _camel_to_snake(d: dict) -> dict:
+    """Convert dict keys from camelCase to snake_case for dataclass construction.
+    
+    Handles both tsToken1 -> ts_token_1 and hsmCountersignature -> hsm_countersignature.
+    """
+    import re
+    result = {}
+    for k, v in d.items():
+        snake = re.sub(r'(?<!^)(?=[A-Z])', '_', k)      # tsToken1 -> ts_Token1
+        snake = re.sub(r'(?<=[a-zA-Z])(?=\d)', '_', snake)  # ts_Token1 -> ts_Token_1
+        snake = snake.lower()                              # ts_Token_1 -> ts_token_1
+        result[snake] = v
+    return result
+
+
 @dataclass
 class IngestRecord:
     """Ledger ingest record — anchor row for a sealed bundle."""
@@ -224,5 +239,5 @@ class CustodyLedger:
         with open(self.storage_path, "r") as f:
             data = json.load(f)
         self.ledger_length = data.get("ledgerLength", 0)
-        self.records = [IngestRecord(**r) for r in data.get("records", [])]
-        self.heads = [HeadRecord(**h) for h in data.get("heads", [])]
+        self.records = [IngestRecord(**_camel_to_snake(r)) for r in data.get("records", [])]
+        self.heads = [HeadRecord(**_camel_to_snake(h)) for h in data.get("heads", [])]
