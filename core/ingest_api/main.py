@@ -36,6 +36,9 @@ from notices.api import router as notices_router
 from notices.notice_store import NoticeStore
 from case_lifecycle.api import router as cases_router
 from case_lifecycle.case_states import CaseLifecycle
+from tsa.tsa_client import TsaClient, make_imprint
+from hsm.hsm import Hsm
+from tsa.pending_store import PendingTokenCase, TsaPendingStore
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -79,6 +82,11 @@ PAIR_TIMEOUT_SEC = 600  # 10 minutes
 
 # ── Custody ledger ──
 ledger = CustodyLedger(storage_path="data/ledger.json")
+
+# ── TSA + HSM (Phase 2 completion, §7.1) ──
+tsa_client = TsaClient(simulated=True)
+hsm = Hsm(simulated=True)
+tsa_pending = TsaPendingStore(storage_path="data/tsa_pending.json")
 
 # ── Anti-replay: per-device monotonic counter watermark (simulated) ──
 _device_watermarks: dict[str, int] = {}  # deviceId -> last accepted counter
@@ -253,15 +261,64 @@ async def post_bundle(
     # Compute manifest hash
     manifest_hash = _compute_manifest_hash(bundle.get("manifest", {}))
 
-    # Build ingest record
+    # Build ingest record fields
     device_signature = bundle.get("deviceSignature", {}).get("signature", "")
     merkle_root = bundle.get("merkle", {}).get("root", "")
+
+    # ── Phase 2: fetch two RFC 3161 TSA tokens over merkleRoot (§7.1) ──
+    imprint_hash, imprint_hex = make_imprint(merkle_root)
+    ts_token_1, ts_token_2 = tsa_client.fetch_both(imprint_hash, imprint_hex)
+
+    # Both-or-queue (§7.4): if either TSA is unreachable, defer
+    if ts_token_1 is None or ts_token_2 is None:
+        pending_case = PendingTokenCase(
+            case_id=str(uuid.uuid4()),
+            bundle_id=bundle_id,
+            event_id=event_id,
+            device_id=buffered["deviceId"],
+            merkle_root=merkle_root,
+            manifest_hash=manifest_hash,
+            device_signature=device_signature,
+            ts_token_1=ts_token_1,
+            ts_token_2=ts_token_2,
+        )
+        tsa_pending.add(pending_case)
+        return {
+            "status": "tsa.deferred",
+            "eventId": event_id,
+            "bundleId": bundle_id,
+            "manifestHash": manifest_hash,
+            "message": "TSA token(s) unavailable — case queued for both-or-queue completion.",
+            "pendingCaseId": pending_case.case_id,
+        }
+
+    # Reserve ledger sequence for HSM countersignature (covers ledgerSeq)
+    expected_seq = ledger.peek_next_seq()
+
+    # HSM countersignature over (deviceSig, merkleRoot, tsToken1, tsToken2,
+    # manifestHash, ingestTime, hsmInternalTime, ledgerSeq)
+    ingest_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    hsm_cs = hsm.countersign(
+        device_signature=device_signature,
+        merkle_root=merkle_root,
+        ts_token_1=ts_token_1.to_canonical_json() if ts_token_1 else None,
+        ts_token_2=ts_token_2.to_canonical_json() if ts_token_2 else None,
+        manifest_hash=manifest_hash,
+        ingest_time=ingest_time,
+        ledger_seq=expected_seq,
+    )
 
     record = IngestRecord(
         bundle_id=bundle_id,
         merkle_root=merkle_root,
         manifest_hash=manifest_hash,
         device_signature=device_signature,
+        ts_token_1=ts_token_1.to_canonical_json() if ts_token_1 else None,
+        ts_token_2=ts_token_2.to_canonical_json() if ts_token_2 else None,
+        ingest_time=ingest_time,
+        ledger_seq=expected_seq,
+        hsm_countersignature=hsm_cs.signature,
+        hsm_internal_time=hsm_cs.hsm_internal_time,
     )
 
     # Append to custody ledger (Phase 2 completion)

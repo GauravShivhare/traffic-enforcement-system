@@ -89,6 +89,7 @@ class CustodyLedger:
         self.storage_path = storage_path
         self.records: list[IngestRecord] = []
         self.heads: list[HeadRecord] = []
+        self.supplements: list[dict] = []
         self.ledger_length = 0
         self._genesis_head: Optional[str] = None
         self._day_hashes: dict[str, str] = {}  # date -> day hash
@@ -208,6 +209,76 @@ class CustodyLedger:
             if r.bundle_id == bundle_id:
                 return r
         return None
+
+    def peek_next_seq(self) -> int:
+        """Return the next ledger sequence number without appending."""
+        return self.ledger_length + 1
+
+    def add_supplement(
+        self,
+        parent_bundle_id: str,
+        supplement_type: str,
+        payload: dict,
+        ts_token_1: Optional[str] = None,
+        ts_token_2: Optional[str] = None,
+        hsm_countersignature: Optional[str] = None,
+        hsm_internal_time: Optional[str] = None,
+    ) -> dict:
+        """Append a typed supplement record (chained to parent).
+
+        Used for late TSA tokens (§7.4): never mutates an appended record,
+        instead appends a linked supplement. Also used for TSA re-anchor
+        epochs (§7.4 playbook).
+        """
+        parent = self.find_record_by_bundle(parent_bundle_id)
+        if not parent:
+            raise ValueError(f"Parent bundle {parent_bundle_id} not found in ledger")
+
+        supplement = {
+            "recordId": str(uuid.uuid4()),
+            "bundleId": parent_bundle_id,
+            "supplementType": supplement_type,
+            "parentRecordId": parent.record_id,
+            "parentLedgerSeq": parent.ledger_seq,
+            "payload": payload,
+            "tsToken1": ts_token_1,
+            "tsToken2": ts_token_2,
+            "hsmCountersignature": hsm_countersignature,
+            "hsmInternalTime": hsm_internal_time,
+            "ingestTime": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        }
+        self.supplements.append(supplement)
+
+        # Extend the head chain with the supplement
+        self.ledger_length += 1
+        prev_head = self.heads[-1].head_digest if self.heads else self._genesis_hash()
+        day_hash = self._compute_day_hash()
+        head_input = f"{prev_head}|{self.ledger_length}|{day_hash}".encode()
+        head_digest = hashlib.sha256(head_input).hexdigest()
+
+        from ledger.ledger import HeadRecord
+        head = HeadRecord(
+            head_digest=head_digest,
+            previous_head_digest=prev_head,
+            ledger_length=self.ledger_length,
+            day_digest=day_hash,
+            timestamp_utc=supplement["ingestTime"],
+            ts_token_1=ts_token_1,
+            ts_token_2=ts_token_2,
+        )
+        self.heads.append(head)
+
+        if self.storage_path:
+            self._persist()
+
+        return {
+            "recordId": supplement["recordId"],
+            "bundleId": parent_bundle_id,
+            "ledgerSeq": self.ledger_length,
+            "headDigest": head_digest,
+            "supplementType": supplement_type,
+            "ingestTime": supplement["ingestTime"],
+        }
 
     def _persist(self):
         """Persist ledger to storage (JSON-lined append-only)."""
