@@ -292,8 +292,9 @@ async def post_bundle(
             "pendingCaseId": pending_case.case_id,
         }
 
+    # ── Phase 4: Atomic append with seq.gap markers (two-phase reserve+commit) ──
     # Reserve ledger sequence for HSM countersignature (covers ledgerSeq)
-    expected_seq = ledger.peek_next_seq()
+    reserved_seq = ledger.reserve_seq(reservation_id=bundle_id)
 
     # HSM countersignature over (deviceSig, merkleRoot, tsToken1, tsToken2,
     # manifestHash, ingestTime, hsmInternalTime, ledgerSeq)
@@ -305,7 +306,7 @@ async def post_bundle(
         ts_token_2=ts_token_2.to_canonical_json() if ts_token_2 else None,
         manifest_hash=manifest_hash,
         ingest_time=ingest_time,
-        ledger_seq=expected_seq,
+        ledger_seq=reserved_seq,
     )
 
     record = IngestRecord(
@@ -316,13 +317,19 @@ async def post_bundle(
         ts_token_1=ts_token_1.to_canonical_json() if ts_token_1 else None,
         ts_token_2=ts_token_2.to_canonical_json() if ts_token_2 else None,
         ingest_time=ingest_time,
-        ledger_seq=expected_seq,
+        ledger_seq=reserved_seq,
         hsm_countersignature=hsm_cs.signature,
         hsm_internal_time=hsm_cs.hsm_internal_time,
     )
 
-    # Append to custody ledger (Phase 2 completion)
-    append_result = ledger.append(record)
+    # Commit at reserved sequence (atomic append phase 2)
+    append_result = ledger.commit_at_seq(
+        reserved_seq, record,
+        ts_token_1=record.ts_token_1,
+        ts_token_2=record.ts_token_2,
+        hsm_countersignature=record.hsm_countersignature,
+        hsm_internal_time=record.hsm_internal_time,
+    )
 
     # Emit to core Kafka bus (simulated — in production: Kafka produce)
     # Topic: evidence.sealed (partition key: bundleId)

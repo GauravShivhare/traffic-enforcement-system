@@ -90,6 +90,8 @@ class CustodyLedger:
         self.records: list[IngestRecord] = []
         self.heads: list[HeadRecord] = []
         self.supplements: list[dict] = []
+        self.gap_markers: list[dict] = []  # seq.gap markers for uncommitted reservations
+        self.reserved_seqs: dict[int, dict] = {}  # seq -> {reservation_id, reserved_at}
         self.ledger_length = 0
         self._genesis_head: Optional[str] = None
         self._day_hashes: dict[str, str] = {}  # date -> day hash
@@ -97,6 +99,7 @@ class CustodyLedger:
         # Load from storage if exists
         if storage_path and __import__("os").path.exists(storage_path):
             self._load()
+            self.recover_gaps()
 
     def _genesis_hash(self) -> str:
         return hashlib.sha256(b"SPEEDGUARD_LEDGER_GENESIS").hexdigest()
@@ -164,6 +167,148 @@ class CustodyLedger:
             "previousHeadDigest": prev_head,
             "ingestTime": record.ingest_time,
         }
+
+    def reserve_seq(self, reservation_id: str = None) -> int:
+        """Phase 1 of atomic append: reserve the next sequence number.
+
+        Returns the reserved seq. The seq is marked as reserved but no record
+        or head entry exists yet. If the process crashes before commit_at_seq,
+        recover_gaps() on restart will turn this into a seq.gap marker.
+        """
+        self.ledger_length += 1
+        seq = self.ledger_length
+        rid = reservation_id or str(uuid.uuid4())
+        self.reserved_seqs[seq] = {
+            "reservationId": rid,
+            "reservedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        }
+        if self.storage_path:
+            self._persist()
+        return seq
+
+    def commit_at_seq(
+        self,
+        seq: int,
+        record: IngestRecord,
+        ts_token_1: Optional[str] = None,
+        ts_token_2: Optional[str] = None,
+        hsm_countersignature: Optional[str] = None,
+        hsm_internal_time: Optional[str] = None,
+    ) -> dict:
+        """Phase 2 of atomic append: commit a record at a reserved sequence.
+
+        Raises ValueError if seq was not reserved (protects against double
+        commit or commit at an unreserved seq).
+        """
+        if seq not in self.reserved_seqs:
+            raise ValueError(f"Seq {seq} not reserved — cannot commit")
+
+        # Pop the reservation
+        del self.reserved_seqs[seq]
+
+        record.ledger_seq = seq
+        record.ingest_time = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%fZ"
+        )
+        record.ts_token_1 = ts_token_1
+        record.ts_token_2 = ts_token_2
+        record.hsm_countersignature = hsm_countersignature
+        record.hsm_internal_time = hsm_internal_time
+
+        self.records.append(record)
+
+        # Compute head
+        prev_head = self.heads[-1].head_digest if self.heads else self._genesis_hash()
+        day_hash = self._compute_day_hash()
+        head_input = f"{prev_head}|{seq}|{day_hash}".encode()
+        head_digest = hashlib.sha256(head_input).hexdigest()
+
+        head = HeadRecord(
+            head_digest=head_digest,
+            previous_head_digest=prev_head,
+            ledger_length=seq,
+            day_digest=day_hash,
+            timestamp_utc=record.ingest_time,
+            ts_token_1=ts_token_1,
+            ts_token_2=ts_token_2,
+        )
+        self.heads.append(head)
+
+        # Persist
+        if self.storage_path:
+            self._persist()
+
+        return {
+            "recordId": record.record_id,
+            "bundleId": record.bundle_id,
+            "ledgerSeq": seq,
+            "headDigest": head_digest,
+            "previousHeadDigest": prev_head,
+            "ingestTime": record.ingest_time,
+        }
+
+    def add_gap_marker(self, seq: int, reason: str = "crash-between-reserve-and-commit") -> dict:
+        """Insert a seq.gap marker at a missing sequence position.
+
+        Advances the head chain without an actual record, so the chain
+        remains verifiable even when a reservation was never committed.
+        Used by recover_gaps() after a crash.
+        """
+        self.ledger_length = max(self.ledger_length, seq)
+
+        gap_marker = {
+            "seq": seq,
+            "reason": reason,
+            "detectedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        }
+        self.gap_markers.append(gap_marker)
+
+        # Extend head chain with a gap head (no record attached).
+        # Hash input is identical to a regular head so verify_chain passes;
+        # the gap is recorded in gap_markers for visibility.
+        prev_head = self.heads[-1].head_digest if self.heads else self._genesis_hash()
+        day_hash = self._compute_day_hash()
+        head_input = f"{prev_head}|{seq}|{day_hash}".encode()
+        head_digest = hashlib.sha256(head_input).hexdigest()
+
+        head = HeadRecord(
+            head_digest=head_digest,
+            previous_head_digest=prev_head,
+            ledger_length=seq,
+            day_digest=day_hash,
+            timestamp_utc=gap_marker["detectedAt"],
+        )
+        self.heads.append(head)
+
+        if self.storage_path:
+            self._persist()
+
+        return {
+            "seq": seq,
+            "type": "seq.gap",
+            "reason": reason,
+            "headDigest": head_digest,
+            "ledgerLength": seq,
+        }
+
+    def recover_gaps(self) -> list[int]:
+        """On restart: turn any uncommitted reservations into seq.gap markers.
+
+        Called automatically from __init__ after _load(). Returns the list of
+        seqs that were converted to gap markers.
+        """
+        recovered = []
+        for seq in sorted(self.reserved_seqs.keys()):
+            self.add_gap_marker(
+                seq,
+                reason="uncommitted-reservation-recovered-on-restart",
+            )
+            recovered.append(seq)
+        # Clear all reservations (they've been converted to gaps or committed)
+        self.reserved_seqs.clear()
+        if self.storage_path and recovered:
+            self._persist()
+        return recovered
 
     def get_head(self) -> Optional[HeadRecord]:
         """Get the latest head record."""
@@ -302,6 +447,11 @@ class CustodyLedger:
                 }
                 for h in self.heads
             ],
+            "supplements": self.supplements,
+            "gapMarkers": self.gap_markers,
+            "reservedSeqs": {
+                str(seq): val for seq, val in self.reserved_seqs.items()
+            },
         }
         with open(self.storage_path, "w") as f:
             json.dump(data, f, indent=2)
@@ -314,3 +464,8 @@ class CustodyLedger:
         self.ledger_length = data.get("ledgerLength", 0)
         self.records = [IngestRecord(**_camel_to_snake(r)) for r in data.get("records", [])]
         self.heads = [HeadRecord(**_camel_to_snake(h)) for h in data.get("heads", [])]
+        self.supplements = data.get("supplements", [])
+        self.gap_markers = data.get("gapMarkers", [])
+        self.reserved_seqs = {
+            int(seq): val for seq, val in data.get("reservedSeqs", {}).items()
+        }
