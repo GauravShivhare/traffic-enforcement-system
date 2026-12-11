@@ -39,6 +39,8 @@ from case_lifecycle.case_states import CaseLifecycle
 from tsa.tsa_client import TsaClient, make_imprint
 from hsm.hsm import Hsm
 from tsa.pending_store import PendingTokenCase, TsaPendingStore
+from time_integrity.counter_gap_analyzer import CounterGapAnalyzer
+from time_integrity.time_integrity_checker import TimeIntegrityChecker
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -87,6 +89,10 @@ ledger = CustodyLedger(storage_path="data/ledger.json")
 tsa_client = TsaClient(simulated=True)
 hsm = Hsm(simulated=True)
 tsa_pending = TsaPendingStore(storage_path="data/tsa_pending.json")
+
+# ── Time integrity (Piece 5, §7) ──
+counter_gap_analyzer = CounterGapAnalyzer(storage_path="data/counter_gaps.json")
+time_integrity_checker = TimeIntegrityChecker(storage_path="data/time_violations.json")
 
 # ── Anti-replay: per-device monotonic counter watermark (simulated) ──
 _device_watermarks: dict[str, int] = {}  # deviceId -> last accepted counter
@@ -331,8 +337,41 @@ async def post_bundle(
         hsm_internal_time=record.hsm_internal_time,
     )
 
-    # Emit to core Kafka bus (simulated — in production: Kafka produce)
-    # Topic: evidence.sealed (partition key: bundleId)
+    # ── Piece 5: Counter-gap analysis + time integrity (§7.5) ──
+    # Counter: prefer device record's monotonicCounter, fall back to metadata counter
+    device_record = bundle.get("manifest", {}).get("deviceRecord", {})
+    device_counter = device_record.get("monotonicCounter", buffered.get("counter", 0))
+
+    # Counter-gap analysis
+    gap_result = counter_gap_analyzer.analyze(
+        device_id=buffered["deviceId"],
+        event_id=event_id,
+        bundle_id=bundle_id,
+        counter=device_counter,
+    )
+
+    # Time integrity check
+    clock = buffered.get("metadata", {}).get("clock", {})
+    device_signed_at = bundle.get("manifest", {}).get("deviceSignature", {}).get("signedAt")
+    tsa_signing_time_1 = ts_token_1.signing_time if ts_token_1 else None
+    tsa_signing_time_2 = ts_token_2.signing_time if ts_token_2 else None
+
+    time_violations = time_integrity_checker.check(
+        event_id=event_id,
+        bundle_id=bundle_id,
+        device_id=buffered["deviceId"],
+        ledger_seq=reserved_seq,
+        ingest_time=ingest_time,
+        clock_source=clock.get("source"),
+        clock_offset_ns=clock.get("offsetNs"),
+        clock_holdover=clock.get("holdover"),
+        device_signed_at=device_signed_at,
+        hsm_internal_time=hsm_cs.hsm_internal_time,
+        tsa_signing_time_1=tsa_signing_time_1,
+        tsa_signing_time_2=tsa_signing_time_2,
+    )
+
+    # Attach integrity results to the Kafka event
     kafka_event = {
         "topic": "evidence.sealed",
         "partitionKey": bundle_id,
@@ -342,6 +381,21 @@ async def post_bundle(
         "ingestTime": append_result["ingestTime"],
         "ledgerSeq": append_result["ledgerSeq"],
         "headDigest": append_result["headDigest"],
+        "counterGap": {
+            "gapType": gap_result.gap_type.value,
+            "gapSize": gap_result.gap_size,
+            "severity": gap_result.severity,
+            "counter": gap_result.counter,
+            "previousCounter": gap_result.previous_counter,
+        },
+        "timeIntegrity": [
+            {
+                "violationType": v.violation_type.value,
+                "severity": v.severity,
+                "detail": v.detail,
+            }
+            for v in time_violations
+        ],
     }
 
     # Clear the pair buffer
@@ -417,4 +471,89 @@ async def get_ledger_head():
         "ledgerLength": head.ledger_length,
         "dayDigest": head.day_digest,
         "timestampUtc": head.timestamp_utc,
+    }
+
+
+# ── Piece 5: Counter-gap & time integrity query endpoints (§7.5) ──
+@app.get("/v1/integrity/counter-gaps")
+async def get_counter_gaps(device_id: Optional[str] = None):
+    """Get counter-gap analysis results. Optionally filter by deviceId."""
+    if device_id:
+        records = counter_gap_analyzer.get_gaps_for_device(device_id)
+    else:
+        records = counter_gap_analyzer.get_all_gaps()
+    return {
+        "count": len(records),
+        "gaps": [
+            {
+                "deviceId": r.device_id,
+                "eventId": r.event_id,
+                "bundleId": r.bundle_id,
+                "counter": r.counter,
+                "previousCounter": r.previous_counter,
+                "gapType": r.gap_type.value,
+                "gapSize": r.gap_size,
+                "severity": r.severity,
+                "detectedAt": r.detected_at,
+            }
+            for r in records
+        ],
+    }
+
+
+@app.get("/v1/integrity/device/{device_id}")
+async def get_device_integrity(device_id: str):
+    """Get current counter watermark and all integrity results for a device."""
+    counter_state = counter_gap_analyzer.get_device_state(device_id)
+    gaps = counter_gap_analyzer.get_gaps_for_device(device_id)
+    time_v = time_integrity_checker.get_violations_for_device(device_id)
+    return {
+        "deviceId": device_id,
+        "counterState": counter_state,
+        "counterGaps": [
+            {
+                "gapType": r.gap_type.value,
+                "gapSize": r.gap_size,
+                "severity": r.severity,
+                "counter": r.counter,
+                "previousCounter": r.previous_counter,
+                "detectedAt": r.detected_at,
+            }
+            for r in gaps
+        ],
+        "timeViolations": [
+            {
+                "violationType": v.violation_type.value,
+                "severity": v.severity,
+                "detail": v.detail,
+                "ledgerSeq": v.ledger_seq,
+                "detectedAt": v.detected_at,
+            }
+            for v in time_v
+        ],
+    }
+
+
+@app.get("/v1/integrity/time-violations")
+async def get_time_violations(device_id: Optional[str] = None):
+    """Get time integrity violations. Optionally filter by deviceId."""
+    if device_id:
+        violations = time_integrity_checker.get_violations_for_device(device_id)
+    else:
+        violations = time_integrity_checker.get_violations()
+    return {
+        "count": len(violations),
+        "violations": [
+            {
+                "eventId": v.event_id,
+                "bundleId": v.bundle_id,
+                "deviceId": v.device_id,
+                "violationType": v.violation_type.value,
+                "severity": v.severity,
+                "detail": v.detail,
+                "ledgerSeq": v.ledger_seq,
+                "detectedAt": v.detected_at,
+            }
+            for v in violations
+        ],
     }
