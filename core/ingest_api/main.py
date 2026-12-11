@@ -53,6 +53,8 @@ from verifier.merkle import verify_merkle_proof
 from device_registry.device_registry import DeviceRegistry, AdmissionDecision
 from device_registry.key_lifecycle import KeyLifecycleManager
 from registry.vehicle_registry import VehicleRegistry
+from legal.certificate import BSA63CertificateGenerator
+from legal.api import router as legal_router
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -152,6 +154,12 @@ _owner_response_api.set_instances(vehicle_registry, ledger, case_lifecycle)
 app.include_router(appeals_router)
 import appeals.api as _appeals_api
 _appeals_api.set_instances(ledger, case_lifecycle)
+
+# Include legal compliance routes (§9 / SYSTEM_PLAN §10)
+app.include_router(legal_router)
+legal_generator = BSA63CertificateGenerator()
+import legal.api as _legal_api
+_legal_api.set_generator(legal_generator)
 
 # ── Anti-replay: per-device monotonic counter watermark (simulated) ──
 _device_watermarks: dict[str, int] = {}  # deviceId -> last accepted counter
