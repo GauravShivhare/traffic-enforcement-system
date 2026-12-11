@@ -23,6 +23,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Optional
 
+from canonical.jcs import canonical_hash
+
 from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -112,8 +114,7 @@ def _utc_now() -> str:
 
 
 def _compute_manifest_hash(manifest: dict) -> str:
-    canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    return canonical_hash(manifest)
 
 
 def _check_anti_replay(device_id: str, event_id: str, counter: int) -> bool:

@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 
+from canonical.jcs import canonical_hash, canonical_json
+
 
 def _camel_to_snake(d: dict) -> dict:
     """Convert dict keys from camelCase to snake_case for dataclass construction.
@@ -60,7 +62,7 @@ class IngestRecord:
         }
 
     def to_canonical_json(self) -> str:
-        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+        return canonical_json(self.to_dict())
 
 
 @dataclass

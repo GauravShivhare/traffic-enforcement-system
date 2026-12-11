@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 from datetime import datetime, timezone
 
+from canonical.jcs import canonical_hash, canonical_bytes
+
 try:
     from cryptography.hazmat.primitives.asymmetric import ed25519
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -35,7 +37,17 @@ class Artifact:
     signed_by: Optional[str] = None
 
     def sha256(self) -> str:
-        return hashlib.sha256(self.data).hexdigest()
+        """SHA-256 of artifact bytes.
+
+        JSON artifacts are JCS-canonicalized before hashing (§7.1);
+        binary artifacts (images) are hashed as raw bytes.
+        """
+        try:
+            import json as _json
+            _json.loads(self.data)
+            return canonical_hash(_json.loads(self.data))
+        except (ValueError, TypeError):
+            return hashlib.sha256(self.data).hexdigest()
 
     def to_manifest_entry(self) -> dict:
         entry = {
@@ -145,9 +157,9 @@ class EvidenceBundle:
         }
 
     def to_canonical_json(self) -> str:
-        """Byte-exact JCS-style canonical JSON for hashing."""
-        # Simple canonicalization: sort keys, no whitespace
-        return json.dumps(self.to_manifest(), sort_keys=True, separators=(",", ":"))
+        """Byte-exact JCS canonical JSON for hashing (§7.1)."""
+        from canonical.jcs import canonical_json
+        return canonical_json(self.to_manifest())
 
 
 class EdgeSealer:
