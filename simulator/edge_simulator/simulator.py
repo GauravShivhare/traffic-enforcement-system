@@ -2,11 +2,14 @@
 
 Ties together vehicle generation, radar tracking, dual verification,
 camera capture, and edge sealing to produce sealed evidence bundles.
+Sends each sealed bundle to the SpeedGuard Ingest API (metadata → bundle pair).
 """
 
 import json
 import time
 import uuid
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -48,6 +51,64 @@ class SimulationConfig:
             processing=raw.get("processing", {}),
             simulation=raw.get("simulation", {}),
             ingest_api=raw.get("ingest_api", {}),
+        )
+
+
+class IngestClient:
+    """HTTP client for the SpeedGuard Ingest API.
+
+    Implements the pair protocol:
+    1. POST /v1/violations — metadata buffered server-side by eventId
+    2. POST /v1/bundles — sealed bundle completes the pair
+    """
+
+    def __init__(self, base_url: str, device_id: str, max_retries: int = 3,
+                 retry_backoff_sec: float = 5.0, enabled: bool = True):
+        self.base_url = base_url.rstrip("/")
+        self.device_id = device_id
+        self.max_retries = max_retries
+        self.retry_backoff_sec = retry_backoff_sec
+        self.enabled = enabled
+
+    def _post(self, path: str, body: dict, extra_headers: dict) -> dict:
+        """POST JSON with retry logic. Returns parsed response dict."""
+        if not self.enabled:
+            return {"status": "skipped", "reason": "ingest disabled"}
+
+        # base_url already includes /v1 prefix (from config), so paths are relative
+        url = f"{self.base_url}{path}"
+        data = json.dumps(body).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "X-Device-Id": self.device_id,
+            **extra_headers,
+        }
+
+        last_error = None
+        for attempt in range(1, self.max_retries + 1):
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    body_text = resp.read().decode("utf-8")
+                    return json.loads(body_text) if body_text else {"status": resp.status}
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
+                last_error = exc
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_backoff_sec * attempt)
+        raise RuntimeError(f"Ingest API request failed after {self.max_retries} retries: {last_error}")
+
+    def post_violation(self, event_id: str, metadata: dict, monotonic_counter: int) -> dict:
+        return self._post(
+            "/violations",
+            metadata,
+            extra_headers={"X-Event-Id": event_id, "X-Monotonic-Counter": str(monotonic_counter)},
+        )
+
+    def post_bundle(self, event_id: str, bundle: dict) -> dict:
+        return self._post(
+            "/bundles",
+            bundle,
+            extra_headers={"X-Event-Id": event_id},
         )
 
 
@@ -97,6 +158,17 @@ class EdgeSimulator:
             config_hash=self.config_hash,
             monotonic_counter=self.monotonic_counter,
             signing_key_pem=self.signing_key_pem,
+        )
+
+        # Ingest API client
+        ingest_cfg = self.config.ingest_api or {}
+        ingest_url = ingest_cfg.get("base_url", "http://localhost:8080/v1")
+        self.ingest_client = IngestClient(
+            base_url=ingest_url,
+            device_id=self.device_id,
+            max_retries=ingest_cfg.get("max_retries", 3),
+            retry_backoff_sec=ingest_cfg.get("retry_backoff_sec", 5.0),
+            enabled=True,
         )
 
         # Stats
@@ -218,7 +290,10 @@ class EdgeSimulator:
 
         self.stats["bundles_sealed"] += 1
 
-        return {
+        # ── Send to Ingest API: metadata first, then bundle (pair protocol) ──
+        event_id = event_metadata["eventId"]
+        monotonic_counter = self.sealer.counter
+        result = {
             "vehicle": vehicle.to_dict(),
             "trigger": trigger,
             "v2_result": v2_result,
@@ -226,6 +301,29 @@ class EdgeSimulator:
             "bundle": bundle.to_manifest(),
             "event_metadata": event_metadata,
         }
+
+        try:
+            meta_resp = self.ingest_client.post_violation(
+                event_id=event_id,
+                metadata=event_metadata,
+                monotonic_counter=monotonic_counter,
+            )
+            bundle_resp = self.ingest_client.post_bundle(
+                event_id=event_id,
+                bundle=bundle.to_manifest(),
+            )
+            result["ingest"] = {
+                "metadata": meta_resp,
+                "bundle": bundle_resp,
+            }
+        except Exception as exc:  # Ingest failure should not crash simulation
+            result["ingest"] = {
+                "error": str(exc),
+                "status": "ingest_failed",
+            }
+            print(f"  [INGEST ERROR] event={event_id[:8]}: {exc}")
+
+        return result
 
     def run_simulation(self, duration_seconds: int = 60,
                        vehicles_per_hour: Optional[int] = None,
@@ -313,6 +411,10 @@ def main():
                         help="Stop after N sealed bundles (0 = unlimited)")
     parser.add_argument("--output", default=None,
                         help="Output JSONL file")
+    parser.add_argument("--ingest-url", default=None,
+                        help="Ingest API base URL (overrides config)")
+    parser.add_argument("--no-ingest", action="store_true",
+                        help="Do not send bundles to Ingest API (local-only)")
     args = parser.parse_args()
 
     # Resolve config path relative to cwd
@@ -324,6 +426,13 @@ def main():
             config_path = alt
 
     sim = EdgeSimulator(config_path)
+
+    # Override ingest URL from CLI if provided
+    if args.ingest_url:
+        sim.ingest_client.base_url = args.ingest_url.rstrip("/")
+    if args.no_ingest:
+        sim.ingest_client.enabled = False
+
     sim.run_simulation(
         duration_seconds=args.duration,
         vehicles_per_hour=args.vph,
