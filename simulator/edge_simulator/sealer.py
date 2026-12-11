@@ -35,6 +35,7 @@ class Artifact:
     role: Optional[str] = None
     quality_vector: Optional[dict] = None
     signed_by: Optional[str] = None
+    c01_device_signature: Optional[dict] = None
 
     def sha256(self) -> str:
         """SHA-256 of artifact bytes.
@@ -64,6 +65,8 @@ class Artifact:
             entry["qualityVector"] = self.quality_vector
         if self.signed_by:
             entry["signedBy"] = self.signed_by
+        if self.id == "c01" and hasattr(self, "c01_device_signature") and self.c01_device_signature:
+            entry["c01DeviceSignature"] = self.c01_device_signature
         return entry
 
 
@@ -77,6 +80,7 @@ class EvidenceBundle:
     merkle_root: str = ""
     leaves: list[dict] = field(default_factory=list)
     device_signature: Optional[dict] = None
+    c01_device_signature: Optional[dict] = None
     device_record: Optional[dict] = None
     sealed_at_utc: str = ""
 
@@ -126,6 +130,31 @@ class EvidenceBundle:
                 "signature": signature.hex(),
                 "signedAt": self.sealed_at_utc,
             }
+
+            # Piece 3: c01 device-signed Ed25519 — separate signature on the c01 device record
+            c01_record = self.device_record or {}
+            c01_artifact_hash = None
+            c01_artifact_obj = None
+            for a in self.artifacts:
+                if a.id == "c01":
+                    c01_artifact_hash = a.sha256()
+                    c01_artifact_obj = a
+                    break
+            c01_message = (
+                f"{device_cert_serial}|{firmware_version}|{config_hash}|"
+                f"{monotonic_counter}|{c01_record.get('attestationPcrDigest','')}|"
+                f"{c01_artifact_hash or ''}"
+            )
+            c01_signature = private_key.sign(c01_message.encode())
+
+            self.c01_device_signature = {
+                "alg": "Ed25519",
+                "over": "(deviceCertSerial,firmwareVersion,configHash,monotonicCounter,attestationPcrDigest,c01Sha256)",
+                "signature": c01_signature.hex(),
+                "signedAt": self.sealed_at_utc,
+            }
+            if c01_artifact_obj:
+                c01_artifact_obj.c01_device_signature = self.c01_device_signature
         else:
             # Fallback: deterministic HMAC-style signature for simulation without crypto lib
             sig = hashlib.sha256(
@@ -139,11 +168,36 @@ class EvidenceBundle:
                 "note": "simulation mode - cryptography library not available",
             }
 
+            # Piece 3 fallback: c01 device-signed
+            c01_record = self.device_record or {}
+            c01_artifact_hash = None
+            c01_artifact_obj = None
+            for a in self.artifacts:
+                if a.id == "c01":
+                    c01_artifact_hash = a.sha256()
+                    c01_artifact_obj = a
+                    break
+            c01_message = (
+                f"{device_cert_serial}|{firmware_version}|{config_hash}|"
+                f"{monotonic_counter}|{c01_record.get('attestationPcrDigest','')}|"
+                f"{c01_artifact_hash or ''}"
+            )
+            c01_sig = hashlib.sha256((c01_message + "|sim-key").encode()).hexdigest()
+            self.c01_device_signature = {
+                "alg": "Ed25519-sim",
+                "over": "(deviceCertSerial,firmwareVersion,configHash,monotonicCounter,attestationPcrDigest,c01Sha256)",
+                "signature": c01_sig,
+                "signedAt": self.sealed_at_utc,
+                "note": "simulation mode - cryptography library not available",
+            }
+            if c01_artifact_obj:
+                c01_artifact_obj.c01_device_signature = self.c01_device_signature
+
         return self.to_manifest()
 
     def to_manifest(self) -> dict:
         """Export bundle as manifest dict (trust-block-excluded for hashing)."""
-        return {
+        manifest = {
             "manifestVersion": self.manifest_version,
             "bundleId": self.bundle_id,
             "canonicalization": self.canonicalization,
@@ -155,6 +209,9 @@ class EvidenceBundle:
             "deviceSignature": self.device_signature,
             "deviceRecord": self.device_record or {},
         }
+        if self.c01_device_signature:
+            manifest["c01DeviceSignature"] = self.c01_device_signature
+        return manifest
 
     def to_canonical_json(self) -> str:
         """Byte-exact JCS canonical JSON for hashing (§7.1)."""
@@ -253,14 +310,15 @@ class EdgeSealer:
                 f"{self.device_id}-pcr".encode()
             ).hexdigest(),
         }
-        artifacts.append(Artifact(
+        c01_artifact = Artifact(
             id="c01",
             type="application/json",
             data=json.dumps(device_record, sort_keys=True).encode(),
             timestamp_utc=timestamp_utc,
             role="device-record",
             signed_by="device",
-        ))
+        )
+        artifacts.append(c01_artifact)
 
         bundle = EvidenceBundle(
             bundle_id=bundle_id,
