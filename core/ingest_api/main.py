@@ -30,6 +30,8 @@ from pydantic import BaseModel, Field
 from ledger.ledger import CustodyLedger, IngestRecord
 from adjudication.api import router as adjudicate_router
 from adjudication.review_queue import ReviewItem, ReviewStatus
+from notices.api import router as notices_router
+from notices.notice_store import NoticeStore
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -39,12 +41,22 @@ review_queue = __import__("adjudication.review_queue", fromlist=["ReviewQueue"])
     storage_path=review_queue_storage
 )
 
+# ── Notice store ──
+notice_store_storage = "data/notices.json"
+notice_store = NoticeStore(storage_path=notice_store_storage)
+
 # Include adjudication routes
 app.include_router(adjudicate_router)
 
-# Inject shared review queue into the api module
+# Include notices routes
+app.include_router(notices_router)
+
+# Inject shared instances into sub-modules
 import adjudication.api as _adjudication_api
 _adjudication_api.set_review_queue(review_queue)
+
+import notices.api as _notices_api
+_notices_api.set_notice_store(notice_store)
 
 # ── In-memory pair buffer (production: Redis keyed by eventId, 10-min TTL) ──
 _pair_buffer: dict[str, dict] = {}
