@@ -25,9 +25,14 @@ from typing import Optional
 
 from canonical.jcs import canonical_hash
 
-from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi import FastAPI, HTTPException, Header, Request, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
+
+
+def _camel(snake: str) -> str:
+    parts = snake.split("_")
+    return parts[0] + "".join(p.capitalize() for p in parts[1:])
 
 from ledger.ledger import CustodyLedger, IngestRecord
 from adjudication.api import router as adjudicate_router
@@ -43,6 +48,8 @@ from time_integrity.counter_gap_analyzer import CounterGapAnalyzer
 from time_integrity.time_integrity_checker import TimeIntegrityChecker
 from verifier.bundle_verifier import BundleVerifier
 from verifier.merkle import verify_merkle_proof
+from device_registry.device_registry import DeviceRegistry, AdmissionDecision
+from device_registry.key_lifecycle import KeyLifecycleManager
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -102,6 +109,13 @@ PAIR_TIMEOUT_SEC = 600  # 10 minutes
 
 # ── Custody ledger ──
 ledger = CustodyLedger(storage_path="data/ledger.json")
+
+# ── Device registry (Piece 7, §7.5) ──
+device_registry = DeviceRegistry(
+    storage_path="data/device_registry.json",
+    ledger=ledger,
+)
+key_lifecycle = KeyLifecycleManager()
 
 # ── TSA + HSM (Phase 2 completion, §7.1) ──
 tsa_client = TsaClient(simulated=True)
@@ -285,6 +299,56 @@ async def post_bundle(
     if not bundle_id:
         raise HTTPException(status_code=400, detail="Bundle missing bundleId")
 
+    # ── Piece 7: Device revocation + counter watermark admission (§7.5) ──
+    device_id = buffered["deviceId"]
+    device_signed_at = bundle.get("manifest", {}).get("deviceSignature", {}).get("signedAt")
+    evidence_time = device_signed_at or buffered.get("metadata", {}).get("timestampIso", "")
+
+    # Device must be enrolled
+    device = device_registry.get_device(device_id)
+    if device is None:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Device {device_id} not enrolled — bundle rejected",
+        )
+
+    # Zeroized devices cannot sign new bundles
+    if device.status.value == "zeroized":
+        raise HTTPException(
+            status_code=403,
+            detail=f"Device {device_id} zeroized — bundle rejected",
+        )
+
+    # Governed effective-time revocation check
+    if device_registry.is_revoked_at(device_id, evidence_time):
+        rev = device_registry.get_revocation(device_id)
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Device {device_id} revoked (effective "
+                f"{rev.effective_time if rev else 'unknown'}) — bundle rejected"
+            ),
+        )
+
+    # Counter watermark admission rule
+    device_record = bundle.get("manifest", {}).get("deviceRecord", {})
+    bundle_counter = device_record.get("monotonicCounter", buffered.get("counter", 0))
+    admission = device_registry.check_admission(
+        device_id=device_id,
+        bundle_counter=bundle_counter,
+        evidence_time=evidence_time,
+    )
+    if admission.decision == AdmissionDecision.SEV_1:
+        raise HTTPException(
+            status_code=403,
+            detail=f"SEV-1: {admission.detail}",
+        )
+    if admission.decision == AdmissionDecision.UNKNOWN_DEVICE:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Unknown device {device_id} — bundle rejected",
+        )
+
     # ── Complete the pair ──
     buffered["bundle"] = bundle
     buffered["bundleReceivedAt"] = _utc_now()
@@ -372,6 +436,12 @@ async def post_bundle(
         device_id=buffered["deviceId"],
         event_id=event_id,
         bundle_id=bundle_id,
+        counter=device_counter,
+    )
+
+    # ── Piece 7: Update counter watermark from device heartbeat telemetry (§7.5) ──
+    device_registry.update_counter_watermark(
+        device_id=buffered["deviceId"],
         counter=device_counter,
     )
 
@@ -706,4 +776,207 @@ async def verify_heads():
         "forksDetected": len(forks),
         "forks": forks,
         "status": "SEV-1" if forks else "ok",
+    }
+
+
+# ── Piece 7: Admin device lifecycle endpoints (§7.5) ──
+class DeviceEnrollRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, alias_generator=_camel)
+    device_id: str
+    site_id: str
+    cert_serial: str
+    public_key_ed25519: str
+    tpm_ek_hash: str
+    enrolled_by: str
+    dual_authorized: bool = True
+
+
+class DeviceRevokeRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, alias_generator=_camel)
+    authorized_by: str
+    effective_time: Optional[str] = None
+    dual_authorized: bool = False
+    grace_window_hours: int = 0
+    reason: str = ""
+
+
+class DeviceRotateRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, alias_generator=_camel)
+    new_public_key_ed25519: str
+    cross_signature: str
+    authorized_by: str
+    dual_authorized: bool = True
+
+
+class DeviceZeroizeRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, alias_generator=_camel)
+    authorized_by: str
+    dual_authorized: bool = True
+
+
+class DeviceTamperRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, alias_generator=_camel)
+    sensor_readings: list[dict]
+    dual_authorized_confirmation: bool = False
+    authorized_by: str = ""
+
+
+class DeviceHeartbeatRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True, alias_generator=_camel)
+    counter: int
+
+
+@app.post("/v1/admin/devices/enroll")
+async def admin_enroll_device(req: DeviceEnrollRequest):
+    """Enroll a device (4-eyes ceremony, TPM-EK-verified, ledger event). §7.5"""
+    try:
+        rec = device_registry.enroll(
+            device_id=req.device_id,
+            site_id=req.site_id,
+            cert_serial=req.cert_serial,
+            public_key_ed25519=req.public_key_ed25519,
+            tpm_ek_hash=req.tpm_ek_hash,
+            enrolled_by=req.enrolled_by,
+            dual_authorized=req.dual_authorized,
+        )
+        return {"status": "enrolled", "device": rec.to_dict()}
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/v1/admin/devices/{device_id}/revoke")
+async def admin_revoke_device(device_id: str, req: DeviceRevokeRequest):
+    """Revoke a device with governed effective-time. §7.5
+
+    Default effective time = ceremony ledger timestamp.
+    Deviations require dual authorization, grace window <= 24 h.
+    """
+    try:
+        rev = device_registry.revoke(
+            device_id=device_id,
+            authorized_by=req.authorized_by,
+            effective_time=req.effective_time,
+            dual_authorized=req.dual_authorized,
+            grace_window_hours=req.grace_window_hours,
+            reason=req.reason,
+        )
+        return {"status": "revoked", "revocation": rev.to_dict()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/v1/admin/devices/{device_id}/rotate")
+async def admin_rotate_device(device_id: str, req: DeviceRotateRequest):
+    """Rotate a device's signing key. Cross-signed by predecessor. §7.5"""
+    try:
+        rec = device_registry.rotate(
+            device_id=device_id,
+            new_public_key_ed25519=req.new_public_key_ed25519,
+            cross_signature=req.cross_signature,
+            authorized_by=req.authorized_by,
+            dual_authorized=req.dual_authorized,
+        )
+        return {"status": "rotated", "device": rec.to_dict()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/v1/admin/devices/{device_id}/zeroize")
+async def admin_zeroize_device(device_id: str, req: DeviceZeroizeRequest):
+    """Remote zeroization: dual-authorized, ledger-logged. §7.5
+
+    Signing key zeroized; transport encryption keys retained so queued
+    sealed bundles remain readable.
+    """
+    try:
+        rec = device_registry.zeroize(
+            device_id=device_id,
+            authorized_by=req.authorized_by,
+            dual_authorized=req.dual_authorized,
+        )
+        return {"status": "zeroized", "device": rec.to_dict()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/v1/admin/devices/{device_id}/tamper")
+async def admin_tamper_detect(device_id: str, req: DeviceTamperRequest):
+    """Tamper response: 2-of-3 sensor consensus or dual-authorized remote
+    confirmation -> zeroize + quarantine + revoke. §7.5"""
+    try:
+        ev = device_registry.tamper_detect(
+            device_id=device_id,
+            sensor_readings=req.sensor_readings,
+            dual_authorized_confirmation=req.dual_authorized_confirmation,
+            authorized_by=req.authorized_by,
+        )
+        return {"status": "tamper_handled", "event": ev.to_dict()}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/v1/admin/devices/{device_id}/heartbeat")
+async def admin_device_heartbeat(device_id: str, req: DeviceHeartbeatRequest):
+    """Device heartbeat: report current signing counter watermark. §7.5"""
+    try:
+        rec = device_registry.update_counter_watermark(
+            device_id=device_id,
+            counter=req.counter,
+        )
+        return {"status": "ok", "counterWatermark": rec.counter_watermark}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/v1/admin/devices/{device_id}")
+async def admin_get_device(device_id: str):
+    """Get device status and revocation info. §7.5"""
+    rec = device_registry.get_device(device_id)
+    if not rec:
+        return {"status": "not_found", "deviceId": device_id}
+    rev = device_registry.get_revocation(device_id)
+    tamper_events = device_registry.get_tamper_events(device_id)
+    return {
+        "device": rec.to_dict(),
+        "revocation": rev.to_dict() if rev else None,
+        "tamperEvents": [e.to_dict() for e in tamper_events],
+    }
+
+
+@app.get("/v1/admin/devices")
+async def admin_list_devices():
+    """List all enrolled devices. §7.5"""
+    return {
+        "count": len(device_registry.list_devices()),
+        "devices": [d.to_dict() for d in device_registry.list_devices()],
+    }
+
+
+@app.get("/v1/admin/devices/{device_id}/admission")
+async def admin_check_admission(
+    device_id: str,
+    bundle_counter: int = Query(None, alias="bundleCounter"),
+    evidence_time: Optional[str] = Query(None, alias="evidenceTime"),
+    heartbeat_counter: Optional[int] = Query(None, alias="heartbeatCounter"),
+):
+    """Check bundle admission against device counter watermark. §7.5"""
+    if bundle_counter is None:
+        raise HTTPException(status_code=400, detail="Missing bundleCounter query parameter")
+    if evidence_time is None:
+        evidence_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    result = device_registry.check_admission(
+        device_id=device_id,
+        bundle_counter=bundle_counter,
+        evidence_time=evidence_time,
+        heartbeat_counter=heartbeat_counter,
+    )
+    return {
+        "decision": result.decision.value,
+        "deviceId": result.device_id,
+        "bundleCounter": result.bundle_counter,
+        "watermark": result.watermark,
+        "detail": result.detail,
+        "revoked": result.revoked,
+        "revocationEffectiveTime": result.revocation_effective_time,
+        "evidenceTime": result.evidence_time,
     }
