@@ -32,6 +32,8 @@ from adjudication.api import router as adjudicate_router
 from adjudication.review_queue import ReviewItem, ReviewStatus
 from notices.api import router as notices_router
 from notices.notice_store import NoticeStore
+from case_lifecycle.api import router as cases_router
+from case_lifecycle.case_states import CaseLifecycle
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -57,6 +59,16 @@ _adjudication_api.set_review_queue(review_queue)
 
 import notices.api as _notices_api
 _notices_api.set_notice_store(notice_store)
+
+# ── Case lifecycle ──
+case_lifecycle_storage = "data/case_lifecycle.json"
+case_lifecycle = CaseLifecycle(storage_path=case_lifecycle_storage)
+
+# Include cases routes
+app.include_router(cases_router)
+
+import case_lifecycle.api as _cases_api
+_cases_api.set_case_lifecycle(case_lifecycle)
 
 # ── In-memory pair buffer (production: Redis keyed by eventId, 10-min TTL) ──
 _pair_buffer: dict[str, dict] = {}
@@ -283,6 +295,16 @@ async def post_bundle(
         metadata=metadata,
     )
     review_queue.add(review_item)
+
+    # ── Auto-create case lifecycle record (§8.2) ──
+    case_lifecycle.create_case(
+        item_id=review_item.item_id,
+        bundle_id=bundle_id,
+        event_id=event_id,
+        device_id=buffered["deviceId"],
+        site_id=metadata.get("siteId", ""),
+        metadata=metadata,
+    )
 
     return {
         "status": "sealed_and_ingested",

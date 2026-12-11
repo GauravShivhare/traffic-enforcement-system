@@ -187,10 +187,17 @@ class NoticeStore:
     def get(self, notice_id: str) -> Optional[Notice]:
         return self.notices.get(notice_id)
 
-    def get_by_item(self, item_id: str) -> Optional[Notice]:
+    def get_by_item(self, item_id: str) -> Optional["Notice"]:
         for nid in self.order:
             if self.notices[nid].item_id == item_id:
                 return self.notices[nid]
+        return None
+
+    def get_by_item_and_type(self, item_id: str, notice_type: str) -> Optional["Notice"]:
+        for nid in self.order:
+            n = self.notices[nid]
+            if n.item_id == item_id and n.notice_type == notice_type:
+                return n
         return None
 
     def get_pending_delivery(self) -> list[Notice]:

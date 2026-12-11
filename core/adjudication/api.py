@@ -14,6 +14,9 @@ from pydantic import BaseModel, Field
 
 from .review_queue import ReviewQueue, ReviewItem, ReviewStatus
 
+import case_lifecycle.api as _case_lifecycle_api
+from case_lifecycle.case_states import CaseEvent
+
 router = AdjudicationRouter = APIRouter(prefix="/v1/adjudicate", tags=["adjudicate"])
 
 # ── Review queue is injected by main.py (shared instance) ──
@@ -94,6 +97,20 @@ async def approve_item(item_id: str, req: ApproveRequest,
         raise HTTPException(status_code=404, detail=f"Review item {item_id} not found")
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+    # Transition case lifecycle: REVIEW_PENDING → REVIEW_VERIFIED
+    cl = _case_lifecycle_api.case_lifecycle
+    if cl and CaseEvent:
+        case = cl.get_by_item(item_id)
+        if case:
+            try:
+                cl.transition(
+                    case.case_id, CaseEvent.REVIEWER_APPROVE, reviewer_id,
+                    notes=req.notes,
+                )
+            except ValueError:
+                pass  # case may already be in a different state
+
     return _to_response(item)
 
 
@@ -110,6 +127,20 @@ async def reject_item(item_id: str, req: RejectRequest,
         raise HTTPException(status_code=404, detail=f"Review item {item_id} not found")
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+    # Transition case lifecycle: REVIEW_PENDING → REVIEW_REJECTED
+    cl = _case_lifecycle_api.case_lifecycle
+    if cl and CaseEvent:
+        case = cl.get_by_item(item_id)
+        if case:
+            try:
+                cl.transition(
+                    case.case_id, CaseEvent.REVIEWER_REJECT, reviewer_id,
+                    notes=req.reason,
+                )
+            except ValueError:
+                pass
+
     return _to_response(item)
 
 

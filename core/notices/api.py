@@ -17,6 +17,9 @@ from pydantic import BaseModel, Field
 from .notice_store import NoticeStore, Notice, NoticeStatus
 from .notice_generator import NoticeGenerator
 
+import case_lifecycle.api as _case_lifecycle_api
+from case_lifecycle.case_states import CaseEvent
+
 router = NoticeRouter = APIRouter(prefix="/v1/notices", tags=["notices"])
 
 # ── Notice store is injected by main.py (shared instance) ──
@@ -126,6 +129,22 @@ async def issue_owner_notice(item_id: str, req: IssueOwnerNoticeRequest):
     site_pack = req.site_pack or {}
     notice = notice_generator.generate_owner_notice(item, bundle, metadata, site_pack)
 
+    # Transition case lifecycle: REVIEW_VERIFIED → OWNER_NOTICE_ISSUED
+    cl = _case_lifecycle_api.case_lifecycle
+    if cl and CaseEvent:
+        case = cl.get_by_item(item_id)
+        if case:
+            try:
+                cl.transition(
+                    case.case_id, CaseEvent.ISSUE_OWNER_NOTICE, req.reviewer_id,
+                    notes=req.notes,
+                )
+                case.owner_notice_id = notice.notice_id
+                if cl.storage_path:
+                    cl._persist()
+            except ValueError:
+                pass  # case may already be in a different state
+
     # Emit to core Kafka bus (simulated)
     kafka_event = {
         "topic": "owner.notice.issued",
@@ -177,11 +196,11 @@ async def issue_driver_notice(item_id: str, req: IssueDriverNoticeRequest):
             detail=f"Item {item_id} is {item.status} — must be 'approved' before notice issue",
         )
 
-    existing = notice_store.get_by_item(item_id)
+    existing = notice_store.get_by_item_and_type(item_id, "driver")
     if existing:
         raise HTTPException(
             status_code=409,
-            detail=f"Notice {existing.notice_id} already issued for item {item_id}",
+            detail=f"Driver notice {existing.notice_id} already issued for item {item_id}",
         )
 
     metadata = item.metadata or {}
@@ -201,6 +220,23 @@ async def issue_driver_notice(item_id: str, req: IssueDriverNoticeRequest):
     notice = notice_generator.generate_driver_notice(
         item, bundle, metadata, site_pack, driver_identity=req.driver_identity or None
     )
+
+    # Transition case lifecycle: OWNER_NOTICE_ISSUED → DRIVER_NOTICE_ISSUED
+    # (corroboration may have already moved it; idempotent either way)
+    cl = _case_lifecycle_api.case_lifecycle
+    if cl and CaseEvent:
+        case = cl.get_by_item(item_id)
+        if case:
+            try:
+                cl.transition(
+                    case.case_id, CaseEvent.IDENTITY_CORROBORATED, req.reviewer_id,
+                    notes=req.notes,
+                )
+            except ValueError:
+                pass  # case may already be DRIVER_NOTICE_ISSUED from prior corroboration
+            case.driver_notice_id = notice.notice_id
+            if cl.storage_path:
+                cl._persist()
 
     kafka_event = {
         "topic": "driver.notice.issued",
