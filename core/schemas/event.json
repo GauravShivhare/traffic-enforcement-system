@@ -1,0 +1,101 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ViolationEvent",
+  "description": "Canonical violation event metadata (v1.3, trust-block-excluded for hashing per D13 hash-scope rule)",
+  "type": "object",
+  "required": ["schemaVersion", "eventId", "deviceId", "siteId", "laneId", "direction", "timestampUtc", "enforcement", "vehicle", "driver", "geo", "clock", "modelVersions"],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.3" },
+    "eventId": { "type": "string", "format": "uuid" },
+    "deviceId": { "type": "string" },
+    "siteId": { "type": "string" },
+    "laneId": { "type": "integer" },
+    "direction": { "type": "string", "enum": ["APPROACHING", "RECEDING"] },
+    "timestampUtc": { "type": "string", "format": "date-time" },
+    "enforcement": {
+      "type": "object",
+      "required": ["limitKph", "toleranceKph", "measuredKph", "dopplerKph", "distanceTimeKph", "agreementOk", "trackId", "measurements", "rangeM", "v2FramePair"],
+      "properties": {
+        "limitKph": { "type": "number" },
+        "toleranceKph": { "type": "number" },
+        "measuredKph": { "type": "number" },
+        "dopplerKph": { "type": "number" },
+        "distanceTimeKph": { "type": "number" },
+        "agreementOk": { "type": "boolean" },
+        "trackId": { "type": "string" },
+        "measurements": { "type": "integer" },
+        "rangeM": { "type": "number" },
+        "v2FramePair": {
+          "type": "object",
+          "required": ["fA", "fB", "dtMs", "trackedFeature"],
+          "properties": {
+            "fA": { "type": "string" },
+            "fB": { "type": "string" },
+            "dtMs": { "type": "integer" },
+            "trackedFeature": { "type": "string", "const": "plate-centroid" }
+          }
+        }
+      }
+    },
+    "vehicle": {
+      "type": "object",
+      "required": ["plateRaw", "plateNormalized", "plateConfidence", "vehicleClass", "color"],
+      "properties": {
+        "plateRaw": { "type": "string" },
+        "plateNormalized": { "type": "string" },
+        "plateConfidence": { "type": "number" },
+        "vehicleClass": { "type": "string" },
+        "color": { "type": "string" },
+        "makeHint": { "type": ["string", "null"] }
+      }
+    },
+    "driver": {
+      "type": "object",
+      "required": ["status", "qualityScore", "reasonCode", "frames"],
+      "properties": {
+        "status": { "type": "string" },
+        "qualityScore": { "type": "number" },
+        "reasonCode": { "type": ["string", "null"] },
+        "frames": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "description": "Trust block — EXCLUDED from e01 hash per D13 hash-scope rule",
+      "properties": {
+        "bundleId": { "type": "string" },
+        "merkleRoot": { "type": "string" },
+        "deviceSignature": { "type": "string" },
+        "deviceManifest": { "type": "object" },
+        "calibrationCertId": { "type": "string" },
+        "verificationDue": { "type": "string" },
+        "verificationResult": { "type": "string" }
+      }
+    },
+    "geo": {
+      "type": "object",
+      "required": ["lat", "lon", "headingDeg"],
+      "properties": {
+        "lat": { "type": "number" },
+        "lon": { "type": "number" },
+        "headingDeg": { "type": "number" }
+      }
+    },
+    "clock": {
+      "type": "object",
+      "required": ["source", "offsetNs", "holdover"],
+      "properties": {
+        "source": { "type": "string" },
+        "offsetNs": { "type": "integer" },
+        "holdover": { "type": "boolean" }
+      }
+    },
+    "modelVersions": {
+      "type": "object",
+      "properties": {
+        "anpr": { "type": "string" },
+        "face": { "type": "string" }
+      }
+    }
+  }
+}

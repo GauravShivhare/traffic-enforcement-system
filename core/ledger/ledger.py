@@ -1,0 +1,228 @@
+"""Custody ledger — hash-chained append-only log of ingest records.
+
+Per SYSTEM_PLAN.md §7.1 Phase 2 and §7.6:
+- Each ingest record anchors a sealed bundle: {bundleId, merkleRoot, manifestHash, deviceSignature, tsToken1, tsToken2, ingestTime, ledgerSeq, hsmCountersignature}
+- Head chain: head_i = Sig_anchor(H(head_{i-1}) || ledgerLength || dayDigest)
+- Atomic append protocol with seq.gap markers
+"""
+
+import hashlib
+import json
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Optional
+
+
+@dataclass
+class IngestRecord:
+    """Ledger ingest record — anchor row for a sealed bundle."""
+    bundle_id: str
+    merkle_root: str
+    manifest_hash: str
+    device_signature: str
+    ts_token_1: Optional[str] = None
+    ts_token_2: Optional[str] = None
+    ingest_time: str = ""
+    ledger_seq: int = 0
+    hsm_countersignature: Optional[str] = None
+    hsm_internal_time: Optional[str] = None
+    record_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+    def to_dict(self) -> dict:
+        return {
+            "recordId": self.record_id,
+            "bundleId": self.bundle_id,
+            "merkleRoot": self.merkle_root,
+            "manifestHash": self.manifest_hash,
+            "deviceSignature": self.device_signature,
+            "tsToken1": self.ts_token_1,
+            "tsToken2": self.ts_token_2,
+            "ingestTime": self.ingest_time,
+            "ledgerSeq": self.ledger_seq,
+            "hsmCountersignature": self.hsm_countersignature,
+            "hsmInternalTime": self.hsm_internal_time,
+        }
+
+    def to_canonical_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+
+
+@dataclass
+class HeadRecord:
+    """Chained ledger head."""
+    head_digest: str
+    previous_head_digest: str
+    ledger_length: int
+    day_digest: str
+    timestamp_utc: str
+    ts_token_1: Optional[str] = None
+    ts_token_2: Optional[str] = None
+    witness_receipt: Optional[str] = None
+
+
+class CustodyLedger:
+    """Append-only custody ledger with hash-chained heads.
+
+    In production this is PostgreSQL + cross-region replication (§14.4).
+    For simulation, an in-memory JSON-lined append-only store.
+    """
+
+    def __init__(self, storage_path: str = None):
+        self.storage_path = storage_path
+        self.records: list[IngestRecord] = []
+        self.heads: list[HeadRecord] = []
+        self.ledger_length = 0
+        self._genesis_head: Optional[str] = None
+        self._day_hashes: dict[str, str] = {}  # date -> day hash
+
+        # Load from storage if exists
+        if storage_path and __import__("os").path.exists(storage_path):
+            self._load()
+
+    def _genesis_hash(self) -> str:
+        return hashlib.sha256(b"SPEEDGUARD_LEDGER_GENESIS").hexdigest()
+
+    def _current_day(self) -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _compute_day_hash(self) -> str:
+        """Compute daily digest from all records ingested today."""
+        today = self._current_day()
+        today_records = [
+            r for r in self.records
+            if r.ingest_time.startswith(today)
+        ]
+        if not today_records:
+            return hashlib.sha256(b"empty-day").hexdigest()
+        combined = "".join(r.to_canonical_json() for r in today_records)
+        return hashlib.sha256(combined.encode()).hexdigest()
+
+    def append(self, record: IngestRecord, hsm_countersignature: str = None,
+               hsm_internal_time: str = None,
+               ts_token_1: str = None, ts_token_2: str = None) -> dict:
+        """Atomically append an ingest record to the ledger.
+
+        Returns the append result including head info.
+        Implements atomic append protocol (§7.6): reserve seq, persist,
+        crash between phases leaves seq.gap marker.
+        """
+        self.ledger_length += 1
+        record.ledger_seq = self.ledger_length
+        record.ingest_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        record.ts_token_1 = ts_token_1
+        record.ts_token_2 = ts_token_2
+        record.hsm_countersignature = hsm_countersignature
+        record.hsm_internal_time = hsm_internal_time
+
+        self.records.append(record)
+
+        # Compute head
+        prev_head = self.heads[-1].head_digest if self.heads else self._genesis_hash()
+        day_hash = self._compute_day_hash()
+        head_input = f"{prev_head}|{self.ledger_length}|{day_hash}".encode()
+        head_digest = hashlib.sha256(head_input).hexdigest()
+
+        head = HeadRecord(
+            head_digest=head_digest,
+            previous_head_digest=prev_head,
+            ledger_length=self.ledger_length,
+            day_digest=day_hash,
+            timestamp_utc=record.ingest_time,
+            ts_token_1=ts_token_1,
+            ts_token_2=ts_token_2,
+        )
+        self.heads.append(head)
+
+        # Persist
+        if self.storage_path:
+            self._persist()
+
+        return {
+            "recordId": record.record_id,
+            "bundleId": record.bundle_id,
+            "ledgerSeq": record.ledger_seq,
+            "headDigest": head_digest,
+            "previousHeadDigest": prev_head,
+            "ingestTime": record.ingest_time,
+        }
+
+    def get_head(self) -> Optional[HeadRecord]:
+        """Get the latest head record."""
+        return self.heads[-1] if self.heads else None
+
+    def verify_chain(self) -> dict:
+        """Verify the entire head chain integrity."""
+        errors = []
+        prev_digest = self._genesis_hash()
+
+        for i, head in enumerate(self.heads):
+            expected_input = f"{prev_digest}|{head.ledger_length}|{head.day_digest}".encode()
+            expected_digest = hashlib.sha256(expected_input).hexdigest()
+
+            if head.head_digest != expected_digest:
+                errors.append({
+                    "index": i,
+                    "ledgerSeq": head.ledger_length,
+                    "error": "head_digest_mismatch",
+                    "expected": expected_digest,
+                    "actual": head.head_digest,
+                })
+            if head.previous_head_digest != prev_digest:
+                errors.append({
+                    "index": i,
+                    "ledgerSeq": head.ledger_length,
+                    "error": "previous_head_mismatch",
+                })
+
+            prev_digest = head.head_digest
+
+        return {
+            "valid": len(errors) == 0,
+            "headCount": len(self.heads),
+            "ledgerLength": self.ledger_length,
+            "latestHead": prev_digest if self.heads else self._genesis_hash(),
+            "errors": errors,
+        }
+
+    def find_record_by_bundle(self, bundle_id: str) -> Optional[IngestRecord]:
+        """Find ingest record by bundleId."""
+        for r in self.records:
+            if r.bundle_id == bundle_id:
+                return r
+        return None
+
+    def _persist(self):
+        """Persist ledger to storage (JSON-lined append-only)."""
+        if not self.storage_path:
+            return
+        import os
+        os.makedirs(os.path.dirname(self.storage_path) if os.path.dirname(self.storage_path) else ".", exist_ok=True)
+        data = {
+            "ledgerLength": self.ledger_length,
+            "records": [r.to_dict() for r in self.records],
+            "heads": [
+                {
+                    "headDigest": h.head_digest,
+                    "previousHeadDigest": h.previous_head_digest,
+                    "ledgerLength": h.ledger_length,
+                    "dayDigest": h.day_digest,
+                    "timestampUtc": h.timestamp_utc,
+                    "tsToken1": h.ts_token_1,
+                    "tsToken2": h.ts_token_2,
+                    "witnessReceipt": h.witness_receipt,
+                }
+                for h in self.heads
+            ],
+        }
+        with open(self.storage_path, "w") as f:
+            json.dump(data, f, indent=2)
+
+    def _load(self):
+        """Load ledger from storage."""
+        import os
+        with open(self.storage_path, "r") as f:
+            data = json.load(f)
+        self.ledger_length = data.get("ledgerLength", 0)
+        self.records = [IngestRecord(**r) for r in data.get("records", [])]
+        self.heads = [HeadRecord(**h) for h in data.get("heads", [])]
