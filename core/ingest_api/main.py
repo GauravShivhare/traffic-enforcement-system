@@ -41,6 +41,8 @@ from notices.api import router as notices_router
 from notices.notice_store import NoticeStore
 from case_lifecycle.api import router as cases_router
 from case_lifecycle.case_states import CaseLifecycle
+from owner_response.api import router as owner_response_router
+from appeals.api import router as appeals_router
 from tsa.tsa_client import TsaClient, make_imprint
 from hsm.hsm import Hsm
 from tsa.pending_store import PendingTokenCase, TsaPendingStore
@@ -50,6 +52,7 @@ from verifier.bundle_verifier import BundleVerifier
 from verifier.merkle import verify_merkle_proof
 from device_registry.device_registry import DeviceRegistry, AdmissionDecision
 from device_registry.key_lifecycle import KeyLifecycleManager
+from registry.vehicle_registry import VehicleRegistry
 
 app = FastAPI(title="SpeedGuard Ingest API", version="1.0.0")
 
@@ -117,6 +120,13 @@ device_registry = DeviceRegistry(
 )
 key_lifecycle = KeyLifecycleManager()
 
+# ── Vehicle registry (Vahan-class, §8.3) ──
+vehicle_registry = VehicleRegistry(
+    storage_path="data/vehicle_registry.json",
+    ledger=ledger,
+    simulated=True,
+)
+
 # ── TSA + HSM (Phase 2 completion, §7.1) ──
 tsa_client = TsaClient(simulated=True)
 hsm = Hsm(simulated=True)
@@ -132,6 +142,16 @@ bundle_verifier = BundleVerifier(
     witness_receipts=[],  # simulated witness receipts
     heads=[],  # chained ledger heads
 )
+
+# Include owner-response routes (§8.3)
+app.include_router(owner_response_router)
+import owner_response.api as _owner_response_api
+_owner_response_api.set_instances(vehicle_registry, ledger, case_lifecycle)
+
+# Include appeals routes (§8.3)
+app.include_router(appeals_router)
+import appeals.api as _appeals_api
+_appeals_api.set_instances(ledger, case_lifecycle)
 
 # ── Anti-replay: per-device monotonic counter watermark (simulated) ──
 _device_watermarks: dict[str, int] = {}  # deviceId -> last accepted counter
@@ -257,6 +277,10 @@ async def post_violation(
 
     # Update watermark
     _update_watermark(device_id, counter)
+    try:
+        device_registry.update_counter_watermark(device_id, counter)
+    except ValueError:
+        pass  # device not enrolled yet; anti-replay still works via local dict
 
     return {
         "status": "accepted",
